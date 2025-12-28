@@ -97,18 +97,32 @@ validate_csv_data <- function(df, allow_missing = FALSE) {
   ))
 }
 
-# 欠損値の補間
+# 欠損値の補間（改善版 - より堅牢な補間）
 interpolate_missing <- function(df) {
   df_filled <- df
 
   # 各列（時間列以外）に対して線形補間
   for (i in 2:ncol(df)) {
-    if (any(is.na(df[[i]]))) {
-      df_filled[[i]] <- approx(x = seq_along(df[[i]]),
-                              y = df[[i]],
-                              xout = seq_along(df[[i]]),
-                              method = "linear",
-                              rule = 2)$y
+    col_data <- df[[i]]
+    if (any(is.na(col_data))) {
+      # 有効なデータがあるかチェック
+      valid_idx <- which(!is.na(col_data))
+      if (length(valid_idx) >= 2) {
+        # 線形補間
+        df_filled[[i]] <- approx(
+          x = valid_idx,
+          y = col_data[valid_idx],
+          xout = seq_along(col_data),
+          method = "linear",
+          rule = 2  # 端点は最寄りの値で外挿
+        )$y
+      } else if (length(valid_idx) == 1) {
+        # 1点しかない場合はその値で埋める
+        df_filled[[i]] <- rep(col_data[valid_idx], length(col_data))
+      } else {
+        # 全てNAの場合は0で埋める（警告を出すべきケース）
+        df_filled[[i]] <- rep(0, length(col_data))
+      }
     }
   }
 
@@ -140,7 +154,7 @@ calculate_recommended_params <- function(n_timepoints, n_cycles) {
   ))
 }
 
-# FPCAの実行（改善版 - 自動パラメータ調整）
+# FPCAの実行（改善版 - 堅牢なパラメータ自動調整）
 perform_fpca <- function(time_points, data_matrix, n_basis = 20, n_components = 4,
                         lambda = NULL, smoothing = TRUE) {
 
@@ -149,55 +163,85 @@ perform_fpca <- function(time_points, data_matrix, n_basis = 20, n_components = 
     n_timepoints <- length(time_points)
     n_cycles <- ncol(data_matrix)
 
-    # 基底数の調整（時間点数より少なく、かつ適切な範囲に）
-    max_basis <- floor(n_timepoints * 0.8)  # 時間点数の80%まで
-    adjusted_basis <- min(n_basis, max_basis)
-    adjusted_basis <- max(5, adjusted_basis)  # 最低5
+    # データ行列が1列のみの場合は列ベクトルに変換
+    if (is.null(dim(data_matrix))) {
+      data_matrix <- matrix(data_matrix, ncol = 1)
+      n_cycles <- 1
+    }
+
+    # ========================================
+    # 堅牢なパラメータ自動調整
+    # ========================================
+
+    # B-spline の制約: nbasis >= norder (4)
+    # かつ nbasis <= n_timepoints - 2 (フィッティングのため)
+    norder <- 4
+    min_basis <- norder
+    max_basis <- max(min_basis, n_timepoints - 2)
+
+    # 基底数の調整
+    adjusted_basis <- n_basis
+    if (adjusted_basis > max_basis) {
+      adjusted_basis <- max_basis
+    }
+    if (adjusted_basis < min_basis) {
+      adjusted_basis <- min_basis
+    }
 
     # 主成分数の調整
-    max_components <- min(n_cycles, n_timepoints - 2)
+    # nharm <= min(n_cycles, n_basis - 1, n_timepoints - 2)
+    max_components <- min(n_cycles, adjusted_basis - 1, n_timepoints - 2)
     adjusted_components <- min(n_components, max_components)
-    adjusted_components <- max(2, adjusted_components)  # 最低2
+    adjusted_components <- max(1, adjusted_components)  # 最低1
 
     # 時間範囲
     time_range <- range(time_points)
 
-    # B-スプライン基底の作成
-    if (smoothing) {
-      basis_obj <- create.bspline.basis(rangeval = time_range,
-                                       nbasis = adjusted_basis,
-                                       norder = 4)
-    } else {
-      # 平滑化しない場合は基底数を多くする
-      non_smooth_basis <- min(adjusted_basis * 2, max_basis)
-      basis_obj <- create.bspline.basis(rangeval = time_range,
-                                       nbasis = non_smooth_basis,
-                                       norder = 4)
+    # 時間範囲が同じ場合のエラー回避
+    if (time_range[1] == time_range[2]) {
+      time_range[2] <- time_range[1] + 1
     }
 
-    # 関数データオブジェクトの作成
-    if (smoothing && is.null(lambda)) {
-      # デフォルトのラムダ
+    # ========================================
+    # B-スプライン基底の作成
+    # ========================================
+    basis_obj <- create.bspline.basis(
+      rangeval = time_range,
+      nbasis = adjusted_basis,
+      norder = norder
+    )
+
+    # ========================================
+    # 平滑化パラメータの設定
+    # ========================================
+    if (is.null(lambda)) {
       lambda <- 1e-6
-    } else if (!smoothing) {
+    }
+
+    if (!smoothing) {
       lambda <- 0
     }
 
-    # データを関数データに変換
+    # ========================================
+    # 関数データへの変換
+    # ========================================
     if (lambda > 0) {
-      # 平滑化あり
       fd_par <- fdPar(basis_obj, Lfdobj = 2, lambda = lambda)
       fd_obj <- smooth.basis(time_points, data_matrix, fd_par)$fd
     } else {
-      # 平滑化なし
       fd_obj <- Data2fd(time_points, data_matrix, basis_obj)
     }
 
+    # ========================================
     # PCAの実行
+    # ========================================
     pca_result <- pca.fd(fd_obj, nharm = adjusted_components, centerfns = TRUE)
 
     # 主成分スコア
     pc_scores <- pca_result$scores
+    if (is.null(dim(pc_scores))) {
+      pc_scores <- matrix(pc_scores, ncol = 1)
+    }
     colnames(pc_scores) <- paste0("PC", 1:adjusted_components)
 
     # 分散説明率
@@ -228,7 +272,9 @@ perform_fpca <- function(time_points, data_matrix, n_basis = 20, n_components = 
       fd_obj = fd_obj,
       time_points = time_points,
       adjusted_basis = adjusted_basis,
-      adjusted_components = adjusted_components
+      adjusted_components = adjusted_components,
+      n_timepoints = n_timepoints,
+      n_cycles = n_cycles
     )
 
   }, error = function(e) {
