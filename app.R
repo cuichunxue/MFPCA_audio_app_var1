@@ -22,9 +22,10 @@ library(DT)
 # ヘルパー関数
 ############################################################
 
-# CSVデータの検証
-validate_csv_data <- function(df) {
+# CSVデータの検証（改善版）
+validate_csv_data <- function(df, allow_missing = FALSE) {
   errors <- c()
+  warnings <- c()
 
   # 最低2列（時間 + 1サイクル）が必要
   if (ncol(df) < 2) {
@@ -34,6 +35,20 @@ validate_csv_data <- function(df) {
   # 1列目（時間列）が数値であることを確認
   if (!is.numeric(df[[1]])) {
     errors <- c(errors, "1列目（時間列）は数値である必要があります")
+  } else {
+    # 時間の昇順チェック
+    if (is.unsorted(df[[1]])) {
+      warnings <- c(warnings, "時間列が昇順ではありません。自動的にソートします")
+    }
+
+    # 時間間隔の均一性チェック
+    if (nrow(df) > 2) {
+      time_diffs <- diff(df[[1]])
+      cv_time <- sd(time_diffs) / mean(time_diffs)  # 変動係数
+      if (cv_time > 0.1) {
+        warnings <- c(warnings, sprintf("時間間隔が不規則です（変動係数: %.2f）", cv_time))
+      }
+    }
   }
 
   # 2列目以降が数値であることを確認
@@ -48,35 +63,121 @@ validate_csv_data <- function(df) {
   # 欠損値のチェック
   na_count <- sum(is.na(df))
   if (na_count > 0) {
-    errors <- c(errors, paste0("欠損値が", na_count, "個あります。欠損値を含まないデータをアップロードしてください"))
+    if (!allow_missing) {
+      errors <- c(errors, paste0("欠損値が", na_count, "個あります（全体の",
+                                sprintf("%.1f%%", na_count / (nrow(df) * ncol(df)) * 100),
+                                "）。補間オプションを有効にするか、データをクリーニングしてください"))
+    } else {
+      warnings <- c(warnings, paste0("欠損値が", na_count, "個検出されました。線形補間を実行します"))
+    }
   }
 
-  return(list(valid = length(errors) == 0, errors = errors))
+  # データサイズの警告
+  n_timepoints <- nrow(df)
+  n_cycles <- ncol(df) - 1
+
+  if (n_timepoints < 20) {
+    warnings <- c(warnings, sprintf("時間点数が少ない（%d点）ため、分析精度が低下する可能性があります（推奨: 20点以上）", n_timepoints))
+  }
+
+  if (n_cycles < 5) {
+    warnings <- c(warnings, sprintf("サイクル数が少ない（%d個）ため、統計的信頼性が低下する可能性があります（推奨: 5個以上）", n_cycles))
+  }
+
+  if (n_timepoints * n_cycles > 100000) {
+    warnings <- c(warnings, "大規模データのため、処理に時間がかかる可能性があります")
+  }
+
+  return(list(
+    valid = length(errors) == 0,
+    errors = errors,
+    warnings = warnings,
+    n_timepoints = nrow(df),
+    n_cycles = ncol(df) - 1
+  ))
 }
 
-# FPCAの実行
+# 欠損値の補間
+interpolate_missing <- function(df) {
+  df_filled <- df
+
+  # 各列（時間列以外）に対して線形補間
+  for (i in 2:ncol(df)) {
+    if (any(is.na(df[[i]]))) {
+      df_filled[[i]] <- approx(x = seq_along(df[[i]]),
+                              y = df[[i]],
+                              xout = seq_along(df[[i]]),
+                              method = "linear",
+                              rule = 2)$y
+    }
+  }
+
+  return(df_filled)
+}
+
+# 推奨パラメータの計算
+calculate_recommended_params <- function(n_timepoints, n_cycles) {
+  # 基底数の推奨値: 時間点数の 1/4 ~ 1/3
+  recommended_basis <- max(10, min(30, floor(n_timepoints / 3)))
+
+  # 主成分数の推奨値: サイクル数の 1/5 ~ 1/10、ただし2~10の範囲
+  recommended_components <- max(2, min(10, min(floor(n_cycles / 5), floor(n_timepoints / 5))))
+
+  # 平滑化パラメータの推奨値
+  # データ点数が少ない場合は小さめ、多い場合は大きめ
+  if (n_timepoints < 50) {
+    recommended_lambda <- 1e-7
+  } else if (n_timepoints < 100) {
+    recommended_lambda <- 1e-6
+  } else {
+    recommended_lambda <- 1e-5
+  }
+
+  return(list(
+    basis = recommended_basis,
+    components = recommended_components,
+    lambda = recommended_lambda
+  ))
+}
+
+# FPCAの実行（改善版 - 自動パラメータ調整）
 perform_fpca <- function(time_points, data_matrix, n_basis = 20, n_components = 4,
                         lambda = NULL, smoothing = TRUE) {
 
   tryCatch({
+    # パラメータの自動調整
+    n_timepoints <- length(time_points)
+    n_cycles <- ncol(data_matrix)
+
+    # 基底数の調整（時間点数より少なく、かつ適切な範囲に）
+    max_basis <- floor(n_timepoints * 0.8)  # 時間点数の80%まで
+    adjusted_basis <- min(n_basis, max_basis)
+    adjusted_basis <- max(5, adjusted_basis)  # 最低5
+
+    # 主成分数の調整
+    max_components <- min(n_cycles, n_timepoints - 2)
+    adjusted_components <- min(n_components, max_components)
+    adjusted_components <- max(2, adjusted_components)  # 最低2
+
     # 時間範囲
     time_range <- range(time_points)
 
     # B-スプライン基底の作成
     if (smoothing) {
       basis_obj <- create.bspline.basis(rangeval = time_range,
-                                       nbasis = n_basis,
+                                       nbasis = adjusted_basis,
                                        norder = 4)
     } else {
       # 平滑化しない場合は基底数を多くする
+      non_smooth_basis <- min(adjusted_basis * 2, max_basis)
       basis_obj <- create.bspline.basis(rangeval = time_range,
-                                       nbasis = min(n_basis * 2, length(time_points)),
+                                       nbasis = non_smooth_basis,
                                        norder = 4)
     }
 
     # 関数データオブジェクトの作成
     if (smoothing && is.null(lambda)) {
-      # GCVで最適なラムダを探索
+      # デフォルトのラムダ
       lambda <- 1e-6
     } else if (!smoothing) {
       lambda <- 0
@@ -93,11 +194,11 @@ perform_fpca <- function(time_points, data_matrix, n_basis = 20, n_components = 
     }
 
     # PCAの実行
-    pca_result <- pca.fd(fd_obj, nharm = n_components, centerfns = TRUE)
+    pca_result <- pca.fd(fd_obj, nharm = adjusted_components, centerfns = TRUE)
 
     # 主成分スコア
     pc_scores <- pca_result$scores
-    colnames(pc_scores) <- paste0("PC", 1:n_components)
+    colnames(pc_scores) <- paste0("PC", 1:adjusted_components)
 
     # 分散説明率
     variance_prop <- pca_result$varprop
@@ -125,7 +226,9 @@ perform_fpca <- function(time_points, data_matrix, n_basis = 20, n_components = 
       harmonics_values = harmonics_values,
       reconstructed_values = reconstructed_values,
       fd_obj = fd_obj,
-      time_points = time_points
+      time_points = time_points,
+      adjusted_basis = adjusted_basis,
+      adjusted_components = adjusted_components
     )
 
   }, error = function(e) {
@@ -212,8 +315,7 @@ ui <- dashboardPage(
             tags$ul(
               tags$li(strong("1行目:"), " 変数名（例: time, cycle1, cycle2, ...）"),
               tags$li(strong("1列目:"), " 時間データ（数値）"),
-              tags$li(strong("2列目以降:"), " 各サイクルのデータ（数値）"),
-              tags$li(strong("注意:"), " 欠損値は含めないでください")
+              tags$li(strong("2列目以降:"), " 各サイクルのデータ（数値）")
             ),
 
             hr(),
@@ -223,6 +325,15 @@ ui <- dashboardPage(
             conditionalPanel(
               condition = "input.use_sample == true",
               helpText("サンプルデータ: 正弦波ベースの50サイクル × 100時間点")
+            ),
+
+            hr(),
+
+            checkboxInput("allow_missing", "欠損値の補間を許可", value = FALSE),
+
+            conditionalPanel(
+              condition = "input.allow_missing == true",
+              helpText("線形補間により欠損値を自動的に補完します")
             )
           ),
 
@@ -249,21 +360,29 @@ ui <- dashboardPage(
             status = "warning",
             solidHeader = TRUE,
 
+            # 推奨値の表示
+            uiOutput("recommended_params_ui"),
+
+            hr(),
+
             fluidRow(
               column(3,
                      sliderInput("n_basis",
                                 "基底関数の数:",
-                                min = 5, max = 50, value = 20, step = 1)
+                                min = 5, max = 50, value = 20, step = 1),
+                     helpText("時系列データをB-スプライン基底で表現する際の基底数。多いほど詳細だが過学習のリスクも増加。")
               ),
               column(3,
                      sliderInput("n_components",
                                 "主成分の数:",
-                                min = 2, max = 10, value = 4, step = 1)
+                                min = 2, max = 10, value = 4, step = 1),
+                     helpText("抽出する主成分の数。累積分散説明率が80-90%になる数が推奨。")
               ),
               column(3,
                      checkboxInput("smoothing",
                                   "平滑化を適用",
-                                  value = TRUE)
+                                  value = TRUE),
+                     helpText("データ平滑化を行うとノイズが軽減されます。")
               ),
               column(3,
                      conditionalPanel(
@@ -272,7 +391,8 @@ ui <- dashboardPage(
                                    "平滑化パラメータ (λ):",
                                    value = 1e-6,
                                    min = 0,
-                                   step = 1e-7)
+                                   step = 1e-7),
+                       helpText("小さいほどデータに忠実、大きいほど滑らか。")
                      )
               )
             ),
@@ -551,7 +671,7 @@ server <- function(input, output, session) {
     return(df)
   }
 
-  # データの読み込み
+  # データの読み込み（改善版）
   observe({
     if (input$use_sample) {
       # サンプルデータを使用
@@ -564,18 +684,50 @@ server <- function(input, output, session) {
       tryCatch({
         df <- read.csv(input$csv_file$datapath, header = TRUE)
 
-        # データ検証
-        validation <- validate_csv_data(df)
+        # データ検証（欠損値補間オプションを考慮）
+        validation <- validate_csv_data(df, allow_missing = input$allow_missing)
 
         if (validation$valid) {
+          # 欠損値補間
+          if (input$allow_missing && sum(is.na(df)) > 0) {
+            df <- interpolate_missing(df)
+            showNotification(
+              "欠損値を線形補間しました",
+              type = "message",
+              duration = 5
+            )
+          }
+
+          # 時間列のソート（必要な場合）
+          if (is.unsorted(df[[1]])) {
+            df <- df[order(df[[1]]), ]
+            showNotification(
+              "時間列を昇順にソートしました",
+              type = "message",
+              duration = 5
+            )
+          }
+
           rv$data <- df
           rv$time_col <- df[, 1]
           rv$data_matrix <- as.matrix(df[, -1])
+
+          # 警告の表示
+          if (length(validation$warnings) > 0) {
+            for (warn in validation$warnings) {
+              showNotification(
+                warn,
+                type = "warning",
+                duration = 10
+              )
+            }
+          }
+
         } else {
           showNotification(
             paste("データエラー:", paste(validation$errors, collapse = "; ")),
             type = "error",
-            duration = 10
+            duration = 15
           )
           rv$data <- NULL
         }
@@ -583,7 +735,8 @@ server <- function(input, output, session) {
       }, error = function(e) {
         showNotification(
           paste("ファイル読み込みエラー:", e$message),
-          type = "error"
+          type = "error",
+          duration = 10
         )
         rv$data <- NULL
       })
@@ -641,6 +794,29 @@ server <- function(input, output, session) {
     )
   })
 
+  # 推奨パラメータの表示
+  output$recommended_params_ui <- renderUI({
+    req(rv$data)
+
+    n_timepoints <- nrow(rv$data)
+    n_cycles <- ncol(rv$data) - 1
+
+    recommended <- calculate_recommended_params(n_timepoints, n_cycles)
+
+    div(
+      style = "background-color: #f0f8ff; padding: 10px; border-radius: 5px; margin-bottom: 10px;",
+      h5(icon("info-circle"), " 推奨パラメータ（データサイズに基づく）"),
+      tags$ul(
+        tags$li(strong("基底関数の数: "), recommended$basis,
+               sprintf(" （時間点数%dの約1/3）", n_timepoints)),
+        tags$li(strong("主成分の数: "), recommended$components,
+               sprintf(" （サイクル数%dを考慮）", n_cycles)),
+        tags$li(strong("平滑化パラメータ: "), sprintf("%.1e", recommended$lambda))
+      ),
+      helpText("これらは推奨値です。データの特性に応じて調整してください。")
+    )
+  })
+
   # サイクル数が変わったらスライダーを更新
   observe({
     req(rv$data_matrix)
@@ -655,7 +831,7 @@ server <- function(input, output, session) {
                      value = 1)
   })
 
-  # FPCA実行
+  # FPCA実行（改善版）
   observeEvent(input$run_fpca, {
     req(rv$time_col, rv$data_matrix)
 
@@ -678,12 +854,27 @@ server <- function(input, output, session) {
 
       if (result$success) {
         rv$fpca_result <- result
+
+        # パラメータ調整の通知
+        if (result$adjusted_basis != input$n_basis ||
+            result$adjusted_components != input$n_components) {
+
+          msg <- sprintf(
+            "パラメータを自動調整しました: 基底数 %d → %d, 主成分数 %d → %d",
+            input$n_basis, result$adjusted_basis,
+            input$n_components, result$adjusted_components
+          )
+
+          showNotification(msg, type = "warning", duration = 10)
+        }
+
         showNotification("FPCA分析が正常に完了しました", type = "message")
+
       } else {
         showNotification(
           paste("FPCA分析エラー:", result$error),
           type = "error",
-          duration = 10
+          duration = 15
         )
       }
     })
